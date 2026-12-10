@@ -289,58 +289,137 @@ def read_dndz(file_path):
     return z_centers, nz, z_edges
 
 
-def read_hp_mask(input_path, verbose=False):
-    """Read Hp Mask.
+def read_hp_mask(input_path, nest=None, dtype=None, verbose=False):
+    """Read a HEALPix mask FITS file.
 
-    Read healpix mask FITS file.
+    By default reads the map in its native pixel ordering (``RING`` or
+    ``NESTED``) and native storage dtype, avoiding unnecessary reordering or
+    upcasting of large masks.
 
-        Parameters
-        ----------
-        input_path : str
-                input file path
-        verbose : bool, optional
-                verbose output if ``True``; default is ``False``
+    Parameters
+    ----------
+    input_path : str or os.PathLike
+        Path to the HEALPix FITS mask file.
+    nest : bool or None, optional
+        Requested pixel ordering: ``True`` for NESTED, ``False`` for RING, or
+        ``None`` (default) to keep the file's native ordering.
+    dtype : numpy.dtype or None, optional
+        Output array dtype passed to :func:`healpy.read_map`. Default ``None``
+        preserves the FITS file's native dtype.
+    verbose : bool, optional
+        Print progress message if ``True``; default is ``False``.
 
-        Returns
-        -------
-        array
-                mask information
-        bool
-                NEST (RING) ordering if ``True`` (``False``)
-        int
-                nside
+    Returns
+    -------
+    mask : numpy.ndarray
+        HEALPix mask array.
+    is_nest : bool
+        ``True`` if ``mask`` is in NESTED ordering, ``False`` if RING.
+    nside : int
+        HEALPix resolution parameter ``NSIDE``.
 
+    Raises
+    ------
+    ValueError
+        If ``nest is None`` and the FITS ``ORDERING`` keyword is missing or
+        unrecognised.
     """
+    path = os.fspath(input_path)
     if verbose:
-        print(f"Reading mask {input_path}...")
+        print(f"Reading mask {path}...")
 
-    nest = False
+    mask, header = hp.read_map(path, h=True, nest=nest, dtype=dtype)
+    header_dict = {str(key).strip().upper(): val for key, val in header}
 
-    # Open input mask
-    mask, header = hp.read_map(
-        input_path,
-        h=True,
-        nest=nest,
+    if nest is None:
+        ordering = str(header_dict.get("ORDERING", "")).strip().upper()
+        if ordering in ("NESTED", "NEST"):
+            is_nest = True
+        elif ordering == "RING":
+            is_nest = False
+        else:
+            raise ValueError(
+                f"Unrecognised or missing ORDERING header in '{path}': {ordering!r}"
+            )
+    else:
+        is_nest = bool(nest)
+
+    nside = (
+        int(header_dict["NSIDE"])
+        if "NSIDE" in header_dict
+        else int(hp.get_nside(mask))
     )
-    for key, value in header:
-        if key == "ORDERING":
-            if value == "RING":
-                if nest:
-                    raise ValueError(
-                        "input mask has ORDENING=RING, set nest to False"
-                    )
-            elif value == "NEST":
-                if not nest:
-                    raise ValueError(
-                        "input mask has ORDENING=NEST, set nest to True"
-                    )
+    return mask, is_nest, nside
 
-    # Get nside from header
-    nside = None
-    for key, value in header:
-        if key == "NSIDE":
-            nside = int(value)
-    if not nside:
-        raise KeyError("NSIDE not found in FITS mask header")
 
-    return mask, nest, nside
+def mask_area_deg2(mask):
+    """Compute the effective footprint area of a HEALPix mask in deg^2.
+
+    Supports binary (boolean or integer) masks and floating-point fractional
+    completeness masks in ``[0, 1]``. Non-finite values, ``healpy.UNSEEN``,
+    and non-positive pixels are excluded.
+
+    Parameters
+    ----------
+    mask : str, os.PathLike, or array-like
+        Path to a HEALPix FITS mask file (read in its native ordering and
+        storage dtype) or a 1D HEALPix map array.
+
+    Returns
+    -------
+    float
+        Effective footprint area in square degrees.
+    """
+    if isinstance(mask, (str, os.PathLike)):
+        arr, _, nside = read_hp_mask(mask, nest=None, dtype=None)
+    else:
+        arr = np.asarray(mask)
+        nside = int(hp.get_nside(arr))
+
+    if np.issubdtype(arr.dtype, np.floating):
+        # Excludes NaN, +/-inf, hp.UNSEEN (negative), and zero/negative pixels.
+        valid = np.isfinite(arr) & (arr > 0)
+        eff_npix = float(np.sum(arr[valid], dtype=np.float64))
+    else:
+        eff_npix = float(np.count_nonzero(arr > 0))
+
+    return eff_npix * float(hp.nside2pixarea(nside, degrees=True))
+
+
+def occupied_area_deg2(ra, dec, nside=4096, weights=None):
+    """Estimate footprint area in deg^2 by counting occupied HEALPix pixels.
+
+    Bins sky positions onto a HEALPix grid at resolution ``nside`` and
+    multiplies the number of unique occupied pixels by the pixel area in
+    square degrees. This avoids allocating a full-sky map and provides a fast
+    fallback when no explicit survey footprint mask is available; prefer
+    :func:`mask_area_deg2` when an explicit mask exists.
+
+    Parameters
+    ----------
+    ra : array-like
+        Right ascension coordinates in degrees.
+    dec : array-like
+        Declination coordinates in degrees.
+    nside : int, optional
+        HEALPix resolution parameter; default is ``4096``.
+    weights : array-like, optional
+        Per-object weights. When provided, only objects with ``weights > 0``
+        contribute.
+
+    Returns
+    -------
+    float
+        Occupied footprint area in square degrees.
+    """
+    ra_arr = np.asarray(ra, dtype=np.float64)
+    dec_arr = np.asarray(dec, dtype=np.float64)
+    if weights is not None:
+        keep = np.asarray(weights) > 0
+        ra_arr = ra_arr[keep]
+        dec_arr = dec_arr[keep]
+    if ra_arr.size == 0:
+        return 0.0
+
+    pix = hp.ang2pix(nside, ra_arr, dec_arr, lonlat=True)
+    return float(np.unique(pix).size * hp.nside2pixarea(nside, degrees=True))
