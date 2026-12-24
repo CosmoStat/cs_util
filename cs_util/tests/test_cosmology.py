@@ -107,6 +107,72 @@ class TestCosmologyHelpers:
         assert "As" in camb_params
         assert camb_params["As"] > 0
 
+    def test_ccl_to_camb_preserves_m_nu(self):
+        """Test that _ccl_to_camb passes total m_nu into CAMB before sigma8->As."""
+        omega_c = TEST_COSMOLOGY["Omega_m"] - TEST_COSMOLOGY["Omega_b"]
+        base_kwargs = dict(
+            Omega_c=omega_c,
+            Omega_b=TEST_COSMOLOGY["Omega_b"],
+            h=TEST_COSMOLOGY["h"],
+            sigma8=TEST_COSMOLOGY["sig8"],
+            n_s=TEST_COSMOLOGY["ns"],
+        )
+
+        params_0 = cosmology._ccl_to_camb(ccl.Cosmology(**base_kwargs, m_nu=0.0))
+        assert params_0["mnu"] == 0.0
+        assert params_0["num_massive_neutrinos"] == 0
+
+        params_006 = cosmology._ccl_to_camb(ccl.Cosmology(**base_kwargs, m_nu=0.06))
+        npt.assert_allclose(params_006["mnu"], 0.06, rtol=1e-6)
+
+        params_03 = cosmology._ccl_to_camb(ccl.Cosmology(**base_kwargs, m_nu=0.3))
+        npt.assert_allclose(params_03["mnu"], 0.3, rtol=1e-6)
+
+        params_list = cosmology._ccl_to_camb(
+            ccl.Cosmology(**base_kwargs, m_nu=[0.1, 0.1, 0.1])
+        )
+        npt.assert_allclose(params_list["mnu"], 0.3, rtol=1e-6)
+
+        # Higher m_nu suppresses small-scale growth, so matching the same
+        # sigma8 requires a larger primordial amplitude As.
+        assert params_03["As"] > params_006["As"] > params_0["As"]
+
+    def test_camb_backend_responds_to_m_nu(self):
+        """Test that get_theo_c_ell(backend='camb') responds to CCL m_nu."""
+        z = np.linspace(0.05, 1.8, 30)
+        nz = np.exp(-0.5 * ((z - 0.7) / 0.15) ** 2)
+        ell = np.array([100, 500, 1000])
+
+        # Fixed A_s and Omega_m so higher m_nu suppresses small-scale C_ell
+        cosmo_006 = ccl.Cosmology(
+            Omega_c=0.259, Omega_b=0.049, h=0.6766, A_s=2.1e-9, n_s=0.9665, m_nu=0.06
+        )
+        cosmo_03 = ccl.Cosmology(
+            Omega_c=0.254, Omega_b=0.049, h=0.6766, A_s=2.1e-9, n_s=0.9665, m_nu=0.3
+        )
+
+        cl_camb_006 = cosmology.get_theo_c_ell(
+            ell, z, nz, backend="camb", cosmo=cosmo_006
+        )["W1xW1"]
+        cl_camb_03 = cosmology.get_theo_c_ell(
+            ell, z, nz, backend="camb", cosmo=cosmo_03
+        )["W1xW1"]
+        cl_ccl_006 = cosmology.get_theo_c_ell(
+            ell, z, nz, backend="ccl", cosmo=cosmo_006
+        )["W1xW1"]
+        cl_ccl_03 = cosmology.get_theo_c_ell(
+            ell, z, nz, backend="ccl", cosmo=cosmo_03
+        )["W1xW1"]
+
+        # Both backends show strong suppression (~14-20% at ell=100-1000) and
+        # agree on the relative m_nu response (to <1% at ell=100 and <3% in the
+        # nonlinear regime, where CAMB mead2020 and CCL halofit differ slightly).
+        ratio_camb = cl_camb_03 / cl_camb_006
+        ratio_ccl = cl_ccl_03 / cl_ccl_006
+        assert ratio_camb[-1] < 0.85
+        npt.assert_allclose(ratio_camb[0], ratio_ccl[0], rtol=0.01)
+        npt.assert_allclose(ratio_camb, ratio_ccl, rtol=0.03)
+
     def test_camb_to_ccl_basic(self):
         """Test CAMB to CCL parameter conversion."""
         ccl_params = cosmology._camb_to_ccl(self.camb_params)
