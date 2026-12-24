@@ -371,12 +371,16 @@ def _ccl_to_camb(cosmo):
     """
 
     h = cosmo["h"]
+    m_nu = float(np.sum(cosmo["m_nu"]))
     camb_params = {
         "H0": h * 100,
         "ombh2": cosmo["Omega_b"] * h**2,
         "omch2": cosmo["Omega_c"] * h**2,
         "ns": cosmo["n_s"],
+        "mnu": m_nu,
     }
+    if m_nu == 0.0:
+        camb_params["num_massive_neutrinos"] = 0
 
     # Handle normalization: prefer As, but convert sigma8 to As if needed
     As_val = cosmo.__getitem__("A_s")
@@ -704,17 +708,12 @@ def get_theo_c_ell(
 
         camb_kwargs = _ccl_to_camb(cosmo)
 
-        # Set up CAMB parameters
+        # Set up CAMB parameters (omch2 from CCL already excludes Omega_nu)
         pars = camb.set_params(
             **camb_kwargs,
             WantTransfer=True,
             NonLinear=camb.model.NonLinear_both,
         )
-
-        # Adjust for neutrino contribution
-        if "mnu" in camb_kwargs and camb_kwargs["mnu"] > 0:
-            omch2_adj = camb_kwargs["omch2"] - pars.omeganu * (pars.H0 / 100) ** 2
-            pars.set_cosmology(omch2=omch2_adj)
 
         # Set up lensing source window. CAMB's min_l is the scalar-C_ell floor
         # (1 or 2 only), so leave it at its default; ell below ell.min() are
